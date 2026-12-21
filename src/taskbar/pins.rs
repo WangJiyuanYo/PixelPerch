@@ -353,6 +353,24 @@ pub fn launch_app(id: &str) -> bool {
     valid_app_id(id) && invoke_item(&format!("{APPS_FOLDER_SHELL}{id}"))
 }
 
+/// Brings a running app forward, or starts it from the Applications folder.
+/// Notifications often identify an already-running desktop app by its AUMID,
+/// so activating its task window is more reliable than starting a second copy.
+pub fn launch_or_activate_app(id: &str) -> bool {
+    if !valid_app_id(id) {
+        return false;
+    }
+    if let Some(w) = crate::taskbar::winwatch::enum_tasks()
+        .into_iter()
+        .find(|w| w.aumid.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(id)))
+    {
+        crate::taskbar::winwatch::activate(w.hwnd);
+        true
+    } else {
+        launch_app(id)
+    }
+}
+
 /// The version in a folder named `app-<version>`, to compare.
 fn version_of(dir: &str) -> Option<Vec<u64>> {
     dir.to_lowercase().strip_prefix("app-")?.split('.').map(|p| p.parse().ok()).collect()

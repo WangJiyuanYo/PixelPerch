@@ -177,15 +177,16 @@ impl NotifPanel {
 
     /// Opens the app that sent `id`, which is then read: it leaves the list,
     /// as in Windows' notification centre (#73).
-    fn open(&mut self, id: u32) {
-        if let Some(i) = self.store.items.iter().find(|i| i.id == id) {
+    fn open(&mut self, id: u32) -> bool {
+        let opened = self.store.items.iter().find(|i| i.id == id).is_some_and(|i| {
             // Checked and opened as a shell item, never as an
             // explorer.exe command line.
-            if !i.aumid.is_empty() {
-                crate::taskbar::pins::launch_app(&i.aumid);
-            }
+            !i.aumid.is_empty() && crate::taskbar::pins::launch_or_activate_app(&i.aumid)
+        });
+        if opened {
+            self.dismiss(id);
         }
-        self.dismiss(id);
+        opened
     }
 
     fn dismiss(&mut self, id: u32) {
@@ -338,7 +339,9 @@ impl Panel for NotifPanel {
     fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {
         let Action::Notif(a) = a else { return false };
         match *a {
-            NotifAction::Open(id) => self.open(id),
+            NotifAction::Open(id) => {
+                self.open(id);
+            }
             NotifAction::Dismiss(id) => self.dismiss(id),
             NotifAction::Mute(id) => {
                 let Some(app) = self.store.items.iter().find(|i| i.id == id).map(|i| i.app.clone()) else { return false };
@@ -432,7 +435,9 @@ impl Panel for NotifPanel {
         let Some(s) = self.swipe.take() else { return false };
         if let_go {
             match s.end() {
-                Lift::Tap(id) => self.open(id),
+                Lift::Tap(id) => {
+                    self.open(id);
+                }
                 Lift::Dismiss(id) => self.dismiss(id),
                 Lift::Back => {}
             }

@@ -2502,14 +2502,15 @@ impl App {
             WM_LBUTTONUP if self.size.is_popup() => {
                 if let Some(id) = app_of_popup(self.popups.current(Self::now_ms())).map(str::to_owned) {
                     // Checked and opened as a shell item, never as a command line.
-                    crate::taskbar::pins::launch_app(&id);
-                    self.waiting.extend(self.popups.clear());
-                    unsafe {
-                        let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
+                    if crate::taskbar::pins::launch_or_activate_app(&id) {
+                        self.waiting.extend(self.popups.clear());
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd()), TIMER_POPUP);
+                        }
+                        // The app is coming: the island doesn't open under the pointer.
+                        self.dwell.block_until_leave();
+                        self.close_popup();
                     }
-                    // The app is coming: the island doesn't open under the pointer.
-                    self.dwell.block_until_leave();
-                    self.close_popup();
                 }
                 Some(LRESULT(0))
             }
