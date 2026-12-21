@@ -65,11 +65,16 @@ impl NumberKeys {
     /// Presses go to another window from now on.
     pub fn report_to(&self, target: HWND) {
         TARGET.store(target.0 as isize, Ordering::Relaxed);
+        // A bar can be rebuilt while a digit is held. Do not let the old
+        // press suppress the first press sent to the new bar.
+        HELD.store(0, Ordering::Relaxed);
     }
 }
 
 impl Drop for NumberKeys {
     fn drop(&mut self) {
+        TARGET.store(0, Ordering::Relaxed);
+        HELD.store(0, Ordering::Relaxed);
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
         }
@@ -119,11 +124,35 @@ fn press_nothing() {
     }
 }
 
+/// The Start hook can still be holding the Win press away from Windows.
+/// Post straight to the dock while it has a live shortcut target.
+pub(crate) fn take_pending_win_digit(vk: u32) -> bool {
+    take_digit(vk, Mods { win: true, shift: down(VK_SHIFT), other: down(VK_CONTROL) || down(VK_MENU) })
+}
+
+fn take_digit(vk: u32, mods: Mods) -> bool {
+    let Some(n) = number(vk, mods) else { return false };
+    if HELD.load(Ordering::Relaxed) == vk {
+        return true;
+    }
+    let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
+    if target.0.is_null() || unsafe { PostMessageW(Some(target), WM_APP_NUMBER, WPARAM(n), LPARAM(isize::from(mods.shift))) }.is_err() {
+        return false;
+    }
+    HELD.store(vk, Ordering::Relaxed);
+    true
+}
+
 /// Runs for every key on the system: only looks closer at a digit.
 unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         // SAFETY: for HC_ACTION, lParam points to the key's KBDLLHOOKSTRUCT.
         let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        if k.flags.0 & LLKHF_UP.0 != 0 && matches!(k.vkCode, 0x5B | 0x5C) {
+            // Releasing Win gives the next press a clean state if Windows
+            // dropped a digit's key-up while the shell changed state.
+            HELD.store(0, Ordering::Relaxed);
+        }
         let digit = (u32::from(b'1')..=u32::from(b'9')).contains(&k.vkCode) && k.flags.0 & LLKHF_INJECTED.0 == 0;
         if digit {
             let held = HELD.load(Ordering::Relaxed) == k.vkCode;
@@ -135,17 +164,9 @@ unsafe extern "system" fn hook_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
                 }
             } else if held {
                 return LRESULT(1);
-            } else {
-                let m = mods();
-                if let Some(n) = number(k.vkCode, m) {
-                    HELD.store(k.vkCode, Ordering::Relaxed);
-                    press_nothing();
-                    let target = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
-                    unsafe {
-                        let _ = PostMessageW(Some(target), WM_APP_NUMBER, WPARAM(n), LPARAM(isize::from(m.shift)));
-                    }
-                    return LRESULT(1);
-                }
+            } else if take_digit(k.vkCode, mods()) {
+                press_nothing();
+                return LRESULT(1);
             }
         }
     }

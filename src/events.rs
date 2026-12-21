@@ -41,6 +41,8 @@ pub const WM_APP_PINS: u32 = WM_APP + 13;
 pub const WM_APP_NET: u32 = WM_APP + 14;
 /// The display's next frame, while something glides (`ui::glide::Frames`).
 pub const WM_APP_FRAME: u32 = WM_APP + 15;
+/// A standalone Win key opened PixelPerch's Start panel.
+pub const WM_APP_START: u32 = WM_APP + 16;
 
 #[derive(Debug)]
 pub enum AppEvent {

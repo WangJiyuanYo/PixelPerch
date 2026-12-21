@@ -200,8 +200,8 @@ impl Default for IslandCfg {
             shape: Shape::Hanging,
             collapsed_w: 200.0,
             collapsed_h: 34.0,
-            expanded_w: 560.0,
-            expanded_h: 260.0,
+            expanded_w: 360.0,
+            expanded_h: 360.0,
             radius_collapsed: 17.0,
             radius_expanded: 28.0,
             top_offset: 8.0,
@@ -249,7 +249,7 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             backdrop: Backdrop::Glass,
-            tint: Rgba(0x1C, 0x1C, 0x1E, 0x80),
+            tint: Rgba(0x1C, 0x1C, 0x1E, 0xC0),
             text: WHITE,
             subtext: WHITE_DIM,
             accent: ACCENT,
@@ -732,7 +732,7 @@ impl Default for TaskbarCfg {
             vertical_align: VerticalAlign::Centre,
             desktop: false,
             desktop_line: true,
-            search: true,
+            search: false,
             mic: true,
             network: true,
             net_speed: false,

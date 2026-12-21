@@ -24,7 +24,7 @@ use windows::core::{HSTRING, Result, w};
 use crate::i18n::{tr, trf};
 use crate::config::{self, Config, ConfigHolder, Dodge, FollowMode};
 use crate::events::{
-    AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_EVENT, WM_APP_FOREGROUND, WM_APP_FRAME, WM_APP_PICKER, WM_APP_PREVIEW, WM_APP_QUIT, WM_APP_SHOW, WM_APP_TRAY,
+    AppEvent, EventSender, WM_APP_ANIM_DONE, WM_APP_EVENT, WM_APP_FOREGROUND, WM_APP_FRAME, WM_APP_PICKER, WM_APP_PREVIEW, WM_APP_QUIT, WM_APP_SHOW, WM_APP_START, WM_APP_TRAY,
 };
 use crate::layout::{RectF, RectI, SizeClass, corner_radius, frame_rect, island_rect, island_size_dip};
 use crate::log;
@@ -51,6 +51,7 @@ use crate::update::{self, Finished, Status};
 use crate::window::tray::{Tray, TrayCommand};
 use crate::window::hotkeys::{Hotkeys, JOBS, Job, Refused};
 use crate::window::{foreground, overlay};
+use crate::window::start_keys::StartKeys;
 
 /// How strong the highlight under the pointer is (alpha of the text colour).
 const HOVER_ALPHA: u8 = 0x1C;
@@ -234,6 +235,8 @@ pub struct App {
     taskbar_created: u32,
     /// Single-instance mutex; released early on Restart.
     mutex: HANDLE,
+    start_keys: Option<StartKeys>,
+    start_menu_open: bool,
 }
 
 /// Corner radius (px), whether the top is flush with the screen edge, and
@@ -439,7 +442,10 @@ fn app_of_popup(popup: Option<&PopupKind>) -> Option<&str> {
 fn panel_ids(cfg: &Config) -> Vec<PanelId> {
     // The dock's battery opens Windows' quick settings instead.
     let windows_quick = cfg.taskbar.enabled && cfg.taskbar.battery == crate::config::BatteryOpens::Windows;
-    let order: Vec<PanelId> = panel_order(&cfg.panels).into_iter().filter(|id| !(windows_quick && *id == PanelId::Controls)).collect();
+    let mut order: Vec<PanelId> = panel_order(&cfg.panels).into_iter().filter(|id| !(windows_quick && *id == PanelId::Controls)).collect();
+    if !order.contains(&PanelId::Search) {
+        order.insert(1.min(order.len()), PanelId::Search);
+    }
     if order.is_empty() { vec![PanelId::Music] } else { order }
 }
 
@@ -552,6 +558,8 @@ impl App {
             tray,
             taskbar_created,
             mutex,
+            start_keys: StartKeys::start(hwnd).inspect_err(|e| log::debug(e)).ok(),
+            start_menu_open: false,
         };
         app.resize_content()?;
         taskbar::sync(&app.cfg.current, &app.dev, &app.tx);
@@ -694,6 +702,22 @@ impl App {
         }
         if self.show_tab(PanelId::Search) {
             self.panel_action(&Action::Search(SearchAction::Focus));
+        }
+    }
+
+    fn toggle_start_menu(&mut self) {
+        if self.start_menu_open {
+            self.collapse();
+            return;
+        }
+        let Some(idx) = self.panels.iter().position(|p| p.id() == PanelId::Search) else { return };
+        self.active = idx;
+        self.start_menu_open = true;
+        self.expand();
+        if self.size == SizeClass::Expanded {
+            self.panel_action(&Action::Search(SearchAction::Focus));
+        } else {
+            self.start_menu_open = false;
         }
     }
 
@@ -1369,6 +1393,7 @@ impl App {
 
     fn collapse(&mut self) {
         self.collapse_pending = false;
+        self.start_menu_open = false;
         self.held_until = None;
         if self.size != SizeClass::Expanded {
             return;
@@ -1912,6 +1937,9 @@ impl App {
         if self.dragging.is_some() || self.bar_drag.is_some() || self.tab_drag.is_some() || self.pressed_in || self.picker.is_some() {
             return;
         }
+        if self.start_menu_open {
+            return;
+        }
         let inside = self.hot_zone().contains(pt.x, pt.y);
         let now = unsafe { GetTickCount64() };
         let delay = self.cfg.current.island.hover_delay_ms;
@@ -2335,6 +2363,10 @@ impl App {
                     Some(Job::ToggleIsland) if self.picker.is_none() => self.toggle_island(),
                     _ => {}
                 }
+                Some(LRESULT(0))
+            }
+            WM_APP_START => {
+                self.toggle_start_menu();
                 Some(LRESULT(0))
             }
             WM_KEYDOWN if self.size == SizeClass::Expanded => {

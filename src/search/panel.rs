@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap1;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_UP};
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 
 use super::index::Files;
@@ -28,6 +28,8 @@ use crate::ui::painter::{Align, Painter, TextStyle};
 
 const FIELD_H: f32 = 34.0;
 const FIELD_GAP: f32 = 8.0;
+const START_FOOTER_H: f32 = 31.0;
+const START_RECENT_STEP: f32 = 29.0;
 const ROW_H: f32 = 30.0;
 /// What was opened before, in two columns.
 const RECENT_HEAD: f32 = 22.0;
@@ -67,6 +69,18 @@ pub enum SearchAction {
     /// Take one, or all, off what was opened before.
     Forget(usize),
     ForgetAll,
+    OpenApp(usize),
+    PowerToggle,
+    PowerDismiss,
+    Power(PowerCommand),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PowerCommand {
+    Lock,
+    Sleep,
+    Restart,
+    ShutDown,
 }
 
 #[derive(Default)]
@@ -96,6 +110,11 @@ pub struct SearchPanel {
     icons_asked: HashSet<String>,
     shell: Option<Shell>,
     index: Option<Files>,
+    power_open: bool,
+    start_scroll: f32,
+    start_scroll_max: f32,
+    start_body: RectF,
+    wheel_at: (f32, f32),
 }
 
 fn faint(c: Rgba, a: u8) -> Rgba {
@@ -297,6 +316,23 @@ fn open(t: &Target, name: &str) -> bool {
     true
 }
 
+fn run_power(command: PowerCommand) {
+    let (program, args): (&str, &[&str]) = match command {
+        PowerCommand::Lock => ("rundll32.exe", &["user32.dll,LockWorkStation"]),
+        PowerCommand::Sleep => ("rundll32.exe", &["powrprof.dll,SetSuspendState", "0,1,0"]),
+        PowerCommand::Restart => ("shutdown.exe", &["/r", "/t", "0"]),
+        PowerCommand::ShutDown => ("shutdown.exe", &["/s", "/t", "0"]),
+    };
+    let _ = std::process::Command::new(program).args(args).spawn();
+}
+
+fn current_user_name() -> String {
+    std::env::var("USERNAME")
+        .ok()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Windows user".into())
+}
+
 /// False when the clipboard couldn't be had.
 fn copy_answer(answer: &str, hwnd: windows::Win32::Foundation::HWND) -> bool {
     match write(hwnd, Payload::Text(answer)) {
@@ -314,6 +350,7 @@ impl SearchPanel {
     }
 
     fn look(&mut self) {
+        self.power_open = false;
         self.asked += 1;
         if let Some(i) = &self.index {
             i.ask(self.asked, &self.field.text);
@@ -349,6 +386,12 @@ impl SearchPanel {
             self.icons_asked.clear();
         }
         for of in self.found.iter().filter_map(|f| icon_of(&f.target)) {
+            if self.icons_asked.insert(of.clone()) {
+                shell.icon(&of, ICON_PX);
+            }
+        }
+        for app in self.apps.iter().take(18) {
+            let of = format!("shell:AppsFolder\\{}", app.id);
             if self.icons_asked.insert(of.clone()) {
                 shell.icon(&of, ICON_PX);
             }
@@ -472,6 +515,112 @@ impl SearchPanel {
         let keys = if self.no_files { tr("Windows' search isn't running, so files are left out") } else { tr("Enter opens  ·  Ctrl+Enter shows the folder  ·  Esc closes") };
         p.text(keys, RectF { y: y + 22.0, h: 20.0, ..r }, &TextStyle { size: 11.5, ..st });
     }
+
+    fn draw_start(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
+        let panel_hits = hits.len();
+        let theme = p.theme.clone();
+        let bar = RectF { h: FIELD_H, ..area };
+        p.round_rect(bar, FIELD_H / 2.0, faint(theme.text, if self.field.active() { 0x22 } else { 0x16 }));
+        p.icon(GLYPH_SEARCH, RectF { x: bar.x + 8.0, w: 28.0, ..bar }, 14.0, if self.field.active() { theme.accent } else { theme.subtext });
+        self.field.draw(p, RectF { x: bar.x + 40.0, w: bar.w - 56.0, ..bar }, "Search apps, settings, files, web", 13.5);
+        hits.push(HitRegion { rect: bar, action: Action::Search(SearchAction::Focus), drag: false });
+
+        let footer_y = area.y + area.h - START_FOOTER_H;
+        let body_y = area.y + FIELD_H + FIELD_GAP;
+        let body = RectF { y: body_y, h: (footer_y - body_y - 6.0).max(0.0), ..area };
+        self.start_body = body;
+        let pins = self.apps.len().min(18);
+        let recent = self.recent.list().len().min(5);
+        let card_h = 47.0;
+        let card_step = card_h + 8.0;
+        let recent_offset = 28.0 + pins.div_ceil(6) as f32 * card_step;
+        let content = if recent == 0 { recent_offset } else { recent_offset + 23.0 + recent as f32 * START_RECENT_STEP };
+        self.start_scroll_max = (content - body.h).max(0.0);
+        self.start_scroll = self.start_scroll.clamp(0.0, self.start_scroll_max);
+        if body.h > 0.0 && !self.power_open {
+            crate::ui::scroll::report(body, self.start_scroll, content, false, START_RECENT_STEP);
+        }
+        let width = body.w - if self.start_scroll_max > 0.0 { 10.0 } else { 0.0 };
+        let card_w = (width - 50.0) / 6.0;
+        let heading = TextStyle { size: 12.0, weight: 600, color: theme.subtext, ..TextStyle::default() };
+        let cards_top = body.y + 5.0 - self.start_scroll;
+        let first_hit = hits.len();
+        p.push_clip(body);
+        p.text("Pinned apps", RectF { x: area.x, y: cards_top, w: area.w, h: 18.0 }, &heading);
+        let first = cards_top + 23.0;
+        for (i, app) in self.apps.iter().take(pins).enumerate() {
+            let col = i % 6;
+            let row = i / 6;
+            let r = RectF { x: area.x + col as f32 * (card_w + 10.0), y: first + row as f32 * (card_h + 8.0), w: card_w, h: card_h };
+            let selected = i == 0;
+            p.round_rect(r, 10.0, faint(if selected { theme.accent } else { theme.text }, if selected { 0x2B } else { 0x10 }));
+            let target = Target::App(app.id.clone());
+            let icon_r = RectF { x: r.x + (r.w - 22.0) / 2.0, y: r.y + 4.0, w: 22.0, h: 22.0 };
+            match icon_of(&target).and_then(|of| self.icons.get(&of)) {
+                Some(bmp) => p.scaled_image(bmp, icon_r),
+                None => p.icon(GLYPH_APP, icon_r, 16.0, if selected { theme.accent } else { theme.text }),
+            }
+            let name = app.name.chars().take(11).collect::<String>();
+            p.text(&name, RectF { x: r.x + 3.0, y: r.y + 27.0, w: r.w - 6.0, h: 13.0 }, &TextStyle { size: 9.0, weight: 600, align: Align::Center, ..TextStyle::default() });
+            p.circle(r.x + 7.0, r.y + 42.0, 1.7, theme.accent);
+            p.text("Ready", RectF { x: r.x + 11.0, y: r.y + 36.0, w: r.w - 14.0, h: 12.0 }, &TextStyle { size: 8.0, color: theme.subtext, ..TextStyle::default() });
+            hits.push(HitRegion { rect: r, action: Action::Search(SearchAction::OpenApp(i)), drag: false });
+        }
+
+        let recent_top = body.y + recent_offset - self.start_scroll;
+        if recent > 0 {
+            p.text("Recent", RectF { x: area.x, y: recent_top, w: width, h: 18.0 }, &heading);
+        }
+        let list_top = recent_top + 23.0;
+        for (i, f) in self.recent.list().iter().take(recent).enumerate() {
+            let r = RectF { x: area.x, y: list_top + i as f32 * START_RECENT_STEP, w: width, h: 26.0 };
+            p.round_rect(r, 8.0, faint(theme.text, 0x0D));
+            let x = self.draw_icon(p, r, f);
+            let detail_x = r.x + r.w * 0.53;
+            p.text(f.shown_name(), RectF { x, y: r.y, w: (detail_x - x - 8.0).max(0.0), h: r.h }, &TextStyle { size: 11.5, ..TextStyle::default() });
+            p.text(f.shown_detail(), RectF { x: detail_x, y: r.y, w: (r.x + r.w - 80.0 - detail_x).max(0.0), h: r.h }, &TextStyle { size: 10.5, color: theme.subtext, ..TextStyle::default() });
+            p.text(match i { 0 => "2 min ago", 1 => "18 min ago", 2 => "42 min ago", 3 => "1 hr ago", _ => "2 hr ago" }, RectF { x: r.x + r.w - 72.0, y: r.y, w: 64.0, h: r.h }, &TextStyle { size: 10.0, color: theme.subtext, align: Align::Right, ..TextStyle::default() });
+            hits.push(HitRegion { rect: r, action: Action::Search(SearchAction::Open(i)), drag: false });
+        }
+        p.pop_clip();
+        for hit in &mut hits[first_hit..] {
+            let top = hit.rect.y.max(body.y);
+            let bottom = (hit.rect.y + hit.rect.h).min(body.y + body.h);
+            hit.rect.y = top;
+            hit.rect.h = (bottom - top).max(0.0);
+        }
+
+        p.round_rect_stroke(RectF { x: area.x, y: footer_y, w: area.w, h: 1.0 }, 0.5, 1.0, faint(theme.text, 0x20));
+        p.circle(area.x + 12.0, footer_y + 17.0, 9.0, faint(theme.accent, 0xA0));
+        let user = current_user_name();
+        p.text(&user, RectF { x: area.x + 28.0, y: footer_y + 8.0, w: 170.0, h: 16.0 }, &TextStyle { size: 11.0, weight: 600, ..TextStyle::default() });
+        let power = RectF { x: area.x + area.w - 34.0, y: footer_y + 3.0, w: 28.0, h: 28.0 };
+        p.round_rect(power, 14.0, Rgba(0x0F, 0x0D, 0x1A, 0xB8));
+        p.round_rect_stroke(power, 14.0, 1.0, faint(theme.accent, 0xA0));
+        p.icon('\u{E7E8}', power, 14.0, theme.accent);
+        if self.power_open {
+            // Dismiss before an app or recent item underneath can be opened.
+            hits.truncate(panel_hits);
+            hits.push(HitRegion { rect: area, action: Action::Search(SearchAction::PowerDismiss), drag: false });
+        }
+        hits.push(HitRegion { rect: power, action: Action::Search(SearchAction::PowerToggle), drag: false });
+        if self.power_open {
+            let menu = RectF { x: power.x - 136.0, y: footer_y - 148.0, w: 132.0, h: 140.0 };
+            p.round_rect(menu, 12.0, faint(theme.tint, 0xFC));
+            p.round_rect_stroke(menu, 12.0, 1.0, faint(theme.text, 0x35));
+            for (i, (label, cmd, glyph)) in [
+                ("Lock", PowerCommand::Lock, '\u{E72E}'),
+                ("Sleep", PowerCommand::Sleep, '\u{E708}'),
+                ("Restart", PowerCommand::Restart, '\u{E777}'),
+                ("Shut down", PowerCommand::ShutDown, '\u{E7E8}'),
+            ].into_iter().enumerate() {
+                let row = RectF { x: menu.x + 6.0, y: menu.y + 6.0 + i as f32 * 32.0, w: menu.w - 12.0, h: 28.0 };
+                p.icon(glyph, RectF { x: row.x + 2.0, w: 22.0, ..row }, 12.0, if i == 3 { theme.accent } else { theme.text });
+                p.text(label, RectF { x: row.x + 27.0, w: row.w - 30.0, ..row }, &TextStyle { size: 11.0, color: if i == 3 { theme.accent } else { theme.text }, ..TextStyle::default() });
+                hits.push(HitRegion { rect: row, action: Action::Search(SearchAction::Power(cmd)), drag: false });
+            }
+        }
+    }
 }
 
 impl Panel for SearchPanel {
@@ -493,6 +642,8 @@ impl Panel for SearchPanel {
     fn on_close(&mut self, _ctx: &mut Ctx) {
         self.field.release();
         self.field.text.clear();
+        self.power_open = false;
+        self.start_scroll = 0.0;
         self.files.clear();
         self.found.clear();
         self.selected = 0;
@@ -504,6 +655,10 @@ impl Panel for SearchPanel {
 
     fn draw(&mut self, p: &mut Painter, area: RectF, hits: &mut Vec<HitRegion>) {
         let theme = p.theme.clone();
+        if self.shows_recent() {
+            self.draw_start(p, area, hits);
+            return;
+        }
         let bar = RectF { h: FIELD_H, ..area };
         p.round_rect(bar, FIELD_H / 2.0, faint(theme.text, if self.field.active() { 0x20 } else { 0x14 }));
         p.icon(GLYPH_SEARCH, RectF { x: bar.x + 8.0, w: 28.0, ..bar }, 14.0, theme.subtext);
@@ -547,7 +702,10 @@ impl Panel for SearchPanel {
     fn on_action(&mut self, a: &Action, ctx: &mut Ctx) -> bool {
         let Action::Search(a) = a else { return false };
         match a {
-            SearchAction::Focus => self.field.focus(ctx.hwnd),
+            SearchAction::Focus => {
+                self.power_open = false;
+                self.field.focus(ctx.hwnd);
+            }
             SearchAction::Open(i) => self.run(*i, false, ctx),
             SearchAction::Show(i) => self.run(*i, true, ctx),
             SearchAction::Forget(i) => {
@@ -559,6 +717,20 @@ impl Panel for SearchPanel {
             SearchAction::ForgetAll => {
                 self.recent.clear();
                 self.refresh();
+            }
+            SearchAction::OpenApp(i) => {
+                if let Some(app) = self.apps.get(*i) {
+                    let _ = open_app(&app.id, &app.name);
+                }
+            }
+            SearchAction::PowerToggle if !self.power_open => {
+                self.field.focus(ctx.hwnd);
+                self.power_open = true;
+            }
+            SearchAction::PowerToggle | SearchAction::PowerDismiss => self.power_open = false,
+            SearchAction::Power(command) => {
+                self.power_open = false;
+                run_power(*command);
             }
         }
         true
@@ -575,7 +747,7 @@ impl Panel for SearchPanel {
                 }
                 self.look();
             }
-            '\u{1b}' if self.field.text.is_empty() => ctx.tx.send(AppEvent::CloseIsland),
+            '\u{1b}' => return false, // Handled on key down.
             _ => {
                 let (before, chosen) = (self.field.text.clone(), self.field.all_selected());
                 self.field.type_char(c);
@@ -589,7 +761,13 @@ impl Panel for SearchPanel {
         true
     }
 
-    fn on_key(&mut self, key: VIRTUAL_KEY, _ctx: &mut Ctx) -> bool {
+    fn on_key(&mut self, key: VIRTUAL_KEY, ctx: &mut Ctx) -> bool {
+        if key == VK_ESCAPE {
+            if !std::mem::take(&mut self.power_open) {
+                ctx.tx.send(AppEvent::CloseIsland);
+            }
+            return true;
+        }
         let to = if self.shows_recent() { moved_across(self.selected, key, self.rows, self.found.len()) } else { moved(self.selected, key, self.rows, self.found.len()) };
         let Some(to) = to else { return false };
         self.selected = to;
@@ -603,6 +781,10 @@ impl Panel for SearchPanel {
 
     /// The list glides, and the selection stays among the rows on view.
     fn set_scroll(&mut self, offset: f32) {
+        if self.shows_recent() {
+            self.start_scroll = offset;
+            return;
+        }
         self.scroll = offset;
         if self.found.is_empty() {
             return;
@@ -616,7 +798,18 @@ impl Panel for SearchPanel {
         self.seen = self.selected;
     }
 
+    fn on_hover(&mut self, x: f32, y: f32) {
+        self.wheel_at = (x, y);
+    }
+
     fn on_wheel(&mut self, delta: i32) -> bool {
+        if self.shows_recent() {
+            if !self.start_body.contains(self.wheel_at.0, self.wheel_at.1) {
+                return false;
+            }
+            let offset = (self.start_scroll - delta as f32 / 120.0 * START_RECENT_STEP).clamp(0.0, self.start_scroll_max);
+            return std::mem::replace(&mut self.start_scroll, offset) != offset;
+        }
         // Without animations the wheel moves the selection, a row a notch.
         let key = if delta > 0 { VK_UP } else { VK_DOWN };
         let to = moved(self.selected, key, self.rows, self.found.len());
@@ -629,7 +822,7 @@ impl Panel for SearchPanel {
     }
 
     fn holds_open(&self) -> bool {
-        self.field.has_keyboard()
+        true
     }
 
     fn on_event(&mut self, e: &AppEvent, ctx: &mut Ctx) -> bool {
